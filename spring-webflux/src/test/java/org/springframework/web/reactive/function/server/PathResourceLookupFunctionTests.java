@@ -33,6 +33,7 @@ import reactor.test.StepVerifier;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.Resource;
+import org.springframework.core.io.UrlResource;
 import org.springframework.http.HttpMethod;
 import org.springframework.web.testfixture.http.server.reactive.MockServerHttpRequest;
 import org.springframework.web.testfixture.server.MockServerWebExchange;
@@ -156,6 +157,57 @@ public class PathResourceLookupFunctionTests {
 		// ... including encoded variants
 		expectEmpty(function, "/resources/%77eb-inf/web.xml");
 		expectEmpty(function, "/resources/%6Deta-inf/MANIFEST.MF");
+	}
+
+	@Test  // CVE-2024-38816
+	public void rejectsBackslashPathTraversal(@TempDir Path temporaryFolder) throws Exception {
+		Path locationFolder = createBackslashTraversalFixture(temporaryFolder);
+
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**",
+				new FileSystemResource(locationFolder.toString() + "/"));
+
+		// A legitimate resource under the location is still served
+		StepVerifier.create(function.apply(request("/resources/response.txt")))
+				.expectNextCount(1)
+				.expectComplete()
+				.verify();
+
+		// Encoded "\\..\": StringUtils#cleanPath cancels the ".." against the empty
+		// path segment, while a file system using "\" as separator does not
+		expectEmpty(function, "/resources/%5C%5C..%5Csecret.txt");
+		expectEmpty(function, "/resources/%5C%5C%2E%2E%5Csecret.txt");
+		expectEmpty(function, "/resources/%5C/..%5Csecret.txt");
+	}
+
+	@Test  // CVE-2024-38816
+	public void rejectsBackslashPathTraversalWithUrlResource(@TempDir Path temporaryFolder) throws Exception {
+		Path locationFolder = createBackslashTraversalFixture(temporaryFolder);
+
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**",
+				new UrlResource(locationFolder.toUri()));
+
+		// A legitimate resource under the location is still served
+		StepVerifier.create(function.apply(request("/resources/response.txt")))
+				.expectNextCount(1)
+				.expectComplete()
+				.verify();
+
+		expectEmpty(function, "/resources/%5C%5C..%5Csecret.txt");
+		expectEmpty(function, "/resources/%5C%5C%2E%2E%5Csecret.txt");
+		expectEmpty(function, "/resources/%2F%2F..%2Fsecret.txt");
+	}
+
+	private static Path createBackslashTraversalFixture(Path temporaryFolder) throws IOException {
+		Files.write(temporaryFolder.resolve("secret.txt"), "secret".getBytes(StandardCharsets.UTF_8));
+		Path locationFolder = Files.createDirectory(temporaryFolder.resolve("public"));
+		Files.write(locationFolder.resolve("response.txt"), "public".getBytes(StandardCharsets.UTF_8));
+		if (File.separatorChar != '\\') {
+			// "\" only separates folders on Windows, where "\\..\secret.txt" escapes the
+			// location; elsewhere it is a plain file name, so create that file to make
+			// a lookup that lets the traversal sequence through find a resource
+			Files.write(locationFolder.resolve("\\\\..\\secret.txt"), "secret".getBytes(StandardCharsets.UTF_8));
+		}
+		return locationFolder;
 	}
 
 	private void expectEmpty(PathResourceLookupFunction function, String requestUri) {

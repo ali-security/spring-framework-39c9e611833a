@@ -30,6 +30,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.Resource;
+import org.springframework.core.io.UrlResource;
 import org.springframework.web.testfixture.servlet.MockHttpServletRequest;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -143,6 +144,51 @@ public class PathResourceLookupFunctionTests {
 		// ... including encoded variants
 		assertThat(function.apply(request("/resources/%77eb-inf/web.xml"))).isEmpty();
 		assertThat(function.apply(request("/resources/%6Deta-inf/MANIFEST.MF"))).isEmpty();
+	}
+
+	@Test  // CVE-2024-38816
+	public void rejectsBackslashPathTraversal(@TempDir Path temporaryFolder) throws Exception {
+		Path locationFolder = createBackslashTraversalFixture(temporaryFolder);
+
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**",
+				new FileSystemResource(locationFolder.toString() + "/"));
+
+		// A legitimate resource under the location is still served
+		assertThat(function.apply(request("/resources/response.txt"))).isPresent();
+
+		// Encoded "\\..\": StringUtils#cleanPath cancels the ".." against the empty
+		// path segment, while a file system using "\" as separator does not
+		assertThat(function.apply(request("/resources/%5C%5C..%5Csecret.txt"))).isEmpty();
+		assertThat(function.apply(request("/resources/%5C%5C%2E%2E%5Csecret.txt"))).isEmpty();
+		assertThat(function.apply(request("/resources/%255C%255C..%255Csecret.txt"))).isEmpty();
+	}
+
+	@Test  // CVE-2024-38816
+	public void rejectsBackslashPathTraversalWithUrlResource(@TempDir Path temporaryFolder) throws Exception {
+		Path locationFolder = createBackslashTraversalFixture(temporaryFolder);
+
+		PathResourceLookupFunction function = new PathResourceLookupFunction("/resources/**",
+				new UrlResource(locationFolder.toUri()));
+
+		// A legitimate resource under the location is still served
+		assertThat(function.apply(request("/resources/response.txt"))).isPresent();
+
+		assertThat(function.apply(request("/resources/%5C%5C..%5Csecret.txt"))).isEmpty();
+		assertThat(function.apply(request("/resources/%255C%255C..%255Csecret.txt"))).isEmpty();
+		assertThat(function.apply(request("/resources/%252F%252F..%252Fsecret.txt"))).isEmpty();
+	}
+
+	private static Path createBackslashTraversalFixture(Path temporaryFolder) throws Exception {
+		Files.write(temporaryFolder.resolve("secret.txt"), "secret".getBytes(StandardCharsets.UTF_8));
+		Path locationFolder = Files.createDirectory(temporaryFolder.resolve("public"));
+		Files.write(locationFolder.resolve("response.txt"), "public".getBytes(StandardCharsets.UTF_8));
+		if (File.separatorChar != '\\') {
+			// "\" only separates folders on Windows, where "\\..\secret.txt" escapes the
+			// location; elsewhere it is a plain file name, so create that file to make
+			// a lookup that lets the traversal sequence through find a resource
+			Files.write(locationFolder.resolve("\\\\..\\secret.txt"), "secret".getBytes(StandardCharsets.UTF_8));
+		}
+		return locationFolder;
 	}
 
 	private ServerRequest request(String requestUri) {
